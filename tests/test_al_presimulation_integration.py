@@ -346,6 +346,31 @@ class ActiveLearningPresimulationIntegrationTests(unittest.TestCase):
                 state = json.load(handle)
             self.assertTrue(state["entries"][0]["run"])
 
+    def test_annotation_targets_in_both_training_splits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, pretrain, out, tmpdir = self._make_workspace(tmp)
+            train = Path(paths["training"])
+            config = yaml.safe_load(train.read_text())
+            config["Datahub"] = {"targets": {"Qa": "cm5"}}
+            train.write_text(yaml.safe_dump(config))
+            launcher, _ = self._launch(paths, pretrain, out, tmpdir, n_iterations=1, n_presim=0)
+            generated = yaml.safe_load(Path(launcher._get_training_path(0)[1]).read_text())
+            for split in ("training", "validation"):
+                self.assertEqual(generated["Datahub"]["datasets"][split]["targets"],
+                                 {"E": "E", "Qa": "cm5"})
+            self.assertEqual(launcher.pretrain_config["Datahub"]["targets"], {"E": "E"})
+
+    def test_charge_labels_must_match_each_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fragments.pkl"
+            fields = {"Qa": "cm5", "Za": "elements"}
+            for bad in ({}, {"cm5": [0.]}, {"cm5": [np.nan, 0.]}):
+                path.write_bytes(pickle.dumps([{"elements": [1, 1], **bad}]))
+                with self.assertRaisesRegex(ValueError, "Invalid cm5"):
+                    active_learning_launcher._check_fragment_charges(str(path), fields)
+            path.write_bytes(pickle.dumps([{"elements": [1, 1], "cm5": [0., 0.]}]))
+            active_learning_launcher._check_fragment_charges(str(path), fields)
+
     def test_zero_presim_leaves_pool_at_seed_after_steered(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths, pretrain, out, tmpdir = self._make_workspace(tmp)

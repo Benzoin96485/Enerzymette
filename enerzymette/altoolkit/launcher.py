@@ -1095,15 +1095,40 @@ class active_learning_launcher:
         annotation_config_path = os.path.join(extraction_path, "annotation.yaml")
         return annotation_file_path, annotation_config_path
 
+    @staticmethod
+    def _check_fragment_charges(path: str, fields: Dict) -> None:
+        charge_key = fields.get("Qa") or "Qa"
+        atom_keys = [fields.get(key) or key for key in ("Za", "Ra")]
+        count_key = fields.get("N") or "N"
+        with open(path, "rb") as handle:
+            fragments = pickle.load(handle)
+        if not fragments:
+            raise ValueError(f"No annotated fragments in {path}")
+        for index, fragment in enumerate(fragments):
+            n_atoms = fragment.get(count_key)
+            if n_atoms is None:
+                n_atoms = next((len(fragment[k]) for k in atom_keys if k in fragment), None)
+            charges = np.asarray(fragment.get(charge_key, []), dtype=float)
+            if not n_atoms or charges.shape != (n_atoms,) or not np.isfinite(charges).all():
+                raise ValueError(f"Invalid {charge_key} for fragment {index} in {path}")
+
     def _annotation_step(self, i: int) -> None:
         annotation_file_path, annotation_config_path = self._get_annotation_path(i)
-        if os.path.exists(annotation_file_path):
-            logger.info(f"Annotated dataset found at {annotation_file_path}. Annotation skipped.")
-            return
-        _, extraction_file_path, *_ = self._get_extraction_path(i)
-
         with open(self.annotation_config_path, "r") as f:
             annotation_config = yaml.load(f, Loader=yaml.FullLoader)
+        multiwfn = annotation_config.get("Multiwfn") or {}
+        check_charges = bool(multiwfn) and multiwfn.get("enabled", True)
+        fields = annotation_config.get("QMDriver", {}).get("pickle_fields") or {}
+        if os.path.exists(annotation_file_path):
+            try:
+                if check_charges:
+                    self._check_fragment_charges(annotation_file_path, fields)
+            except (ValueError, EOFError, pickle.UnpicklingError) as exc:
+                logger.warning(f"Retrying incomplete annotation: {exc}")
+            else:
+                logger.info(f"Annotated dataset found at {annotation_file_path}. Annotation skipped.")
+                return
+        _, extraction_file_path, *_ = self._get_extraction_path(i)
         annotation_config["Supplier"]["path"] = extraction_file_path
         with open(annotation_config_path, "w") as f:
             yaml.dump(annotation_config, f)
@@ -1113,7 +1138,10 @@ class active_learning_launcher:
             stdout=sys.stdout,
             stderr=sys.stderr
         )
-        enerzyme_subprocess.wait()
+        if returncode := enerzyme_subprocess.wait():
+            raise subprocess.CalledProcessError(returncode, enerzyme_subprocess.args)
+        if check_charges:
+            self._check_fragment_charges(annotation_file_path, fields)
         logger.info(f"Annotated dataset saved to {annotation_file_path}")
 
     def _get_training_path(self, i: int) -> str:
@@ -1169,10 +1197,16 @@ class active_learning_launcher:
         os.makedirs(training_path, exist_ok=True)
         self._merge_dataset(i)
         training_set_config = copy.deepcopy(self.pretrain_config["Datahub"])
+        if self.training_config_path:
+            with open(self.training_config_path) as handle:
+                train_config = yaml.safe_load(handle) or {}
+            data_overrides = train_config.get("Datahub") or {}
+            if "targets" in data_overrides:
+                update_config(training_set_config, {"targets": data_overrides["targets"]})
+        validation_set_config = copy.deepcopy(training_set_config)
         training_set_config["data_path"] = training_set_path
         training_set_config.pop("transforms", None)
         training_set_config.pop("global_transforms", None)
-        validation_set_config = copy.deepcopy(self.pretrain_config["Datahub"])
         validation_set_config["data_path"] = validation_set_path
         validation_set_config.pop("transforms", None)
         validation_set_config.pop("global_transforms", None)
@@ -1212,7 +1246,8 @@ class active_learning_launcher:
             stdout=sys.stdout,
             stderr=sys.stderr
         )
-        enerzyme_subprocess.wait()
+        if returncode := enerzyme_subprocess.wait():
+            raise subprocess.CalledProcessError(returncode, enerzyme_subprocess.args)
         shutil.move(os.path.join(training_path, self._get_model_str(i + 1)), os.path.join(self.output_path))
         f = open(os.path.join(training_path, "training_completed"), "w")
         f.close()
