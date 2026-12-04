@@ -15,6 +15,76 @@ A collection of small scripts that are useful for [Enerzyme](https://github.com/
 
 This package supports the workflow for the paper *Enerzyme: A Framework for Efficient Training of Reactive Neural Network Potentials for Enzyme Catalysis with Application to Methyltransferases*, see the [NNP4MTase](https://github.com/Benzoin96485/Enerzyme/tree/main/example/NNP4MTase) example.
 
+## Enerzyme active learning
+
+Run the complete acquisition, annotation, and training loop through the existing CLI:
+
+```bash
+enerzymette enerzyme_active_learning \
+    -p seed_model -o active_learning -t scratch \
+    -sc simulate.yaml -ec extract.yaml -ac annotate.yaml -tc train.yaml \
+    -ix cluster.xyz -pp sammt -n 20 -np 1000
+```
+
+The seed directory supplies `config.yaml` and model weights. Round 1 starts with
+the fragments acquired by its own MD; subsequent rounds accumulate this run's
+training and validation sets. Seed-directory datasets are not imported.
+
+Optional settings in `train.yaml` support foundation-model fine-tuning:
+
+```yaml
+ActiveLearning:
+  split_by: source_frame
+  split_seed: 114514
+  energy_alignment:
+    charge_shift_parameter: charge_shift_ha
+  auto_batch_size:
+    initial: 32
+    memory_fraction: 0.90
+Trainer:
+  batch_size: 32
+  inference_batch_size: 32
+  Optimizer:
+    name: Muon
+    learning_rate: 0.0003
+```
+
+- `split_by: source_frame` keeps fragments from each MD frame in one split.
+  It requires the extractor's `source_frame` SDF property and the annotator's
+  zero-based fragment `index`. The CLI training ratio controls the proportion
+  of frames; failed annotations can change the final proportion of samples.
+- `energy_alignment` fits elemental energy offsets, and optionally a total-charge
+  offset, to **round 1 training labels only**, before fine-tuning. Predictions use
+  Enerzyme's loaded model and inverse data transforms. The reference CSV and
+  model's charge offset must use the same energy units as the labels. A charge
+  parameter must already exist in the model's `build_params` and implement an
+  additive `coefficient * total_charge` energy term. Omit that option for elemental
+  offsets only (`energy_alignment: {}`). This baseline correction retains the
+  model's native charge input; it does not replace charge embeddings or correct
+  geometry-dependent differences between theories. Least squares uses the
+  minimum-norm solution when compositions are rank-deficient, with rank and
+  singular values recorded in `energy_alignment.json`. The aligned reference CSV
+  and charge coefficient are reused for every later round and restart.
+- `auto_batch_size` requires CUDA and one active single-model force field (which
+  can contain a shallow ensemble). Each round probes training and validation
+  separately, using the most expensive fragments by neighbor/atom count and the
+  configured optimizer. Disposable processes perform two full training updates
+  or two validation passes with optimizer state resident. Doubling followed by
+  integer bisection selects the largest tested batch within the memory limit,
+  up to the dataset size. The probes' updates are discarded. Results and logs
+  remain in the round's training directory. The remaining memory provides margin
+  for runtime variation; an untested workload or different GPU may need a new
+  capacity measurement.
+
+Without these options, the existing fragment split and configured batch sizes
+remain in effect. Re-run the same CLI command with the same output directory to
+continue a stopped workflow. Completed stages are skipped; an incomplete
+single-model training round resumes `model_last.pth` with optimizer, scheduler,
+epoch, and early-stopping state. Interrupted data caches are regenerated. A lock
+prevents simultaneous launchers from writing the same run. Completion is recorded
+in `active_learning_completed.json`; a scheduler job can invoke this command
+again after its wall-time limit.
+
 ## IDPP
 Transition path interpolation between reactants and products with IDPP method implemented in [ASE](https://wiki.fysik.dtu.dk/ase/ase/neb.html#ase.mep.neb.idpp_interpolate).
 
