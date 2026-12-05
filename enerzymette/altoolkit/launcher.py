@@ -926,13 +926,13 @@ class active_learning_launcher:
                 if returncode := enerzyme_subprocess.wait():
                     raise subprocess.CalledProcessError(returncode, enerzyme_subprocess.args)
                 if os.path.exists(traj_path):
-                    open(presimulation_completed_flag, "w").close()
                     # Restrained plumed writes plumed.traj.xyz; move aside so
                     # the subsequent steered MD can write a fresh trajectory.
                     if with_plumed_patch and traj_path != presimulation_trajectory_path:
                         if os.path.exists(presimulation_trajectory_path):
                             os.remove(presimulation_trajectory_path)
                         os.rename(traj_path, presimulation_trajectory_path)
+                    open(presimulation_completed_flag, "w").close()
             last_frame = ase.io.read(presimulation_trajectory_path, index=-1)
             ase.io.write(entry["path"], last_frame, format="extxyz")
             ase.io.write(initial_structure_path, last_frame, format="extxyz")
@@ -964,10 +964,20 @@ class active_learning_launcher:
         if os.path.exists(simulation_completed_flag):
             logger.info(f"Simulation completed for {simulation_path} and skipped.")
             return
-        else:
-            if os.path.exists(simulation_path):
-                shutil.rmtree(simulation_path)
-        
+        if os.path.exists(simulation_path):
+            previous = Path(simulation_path).with_name(Path(simulation_path).name + f".interrupted-{time_ns()}")
+            Path(simulation_path).rename(previous)
+            Path(simulation_path).mkdir()
+            # Restart steered MD from the same prepared coordinates. Keep a
+            # completed pre-simulation instead of advancing the pool twice.
+            keep = [initial_structure_path]
+            if (previous / Path(presimulation_completed_flag).name).is_file():
+                keep.extend([presimulation_config_path, presimulation_trajectory_path, presimulation_completed_flag])
+            for path in keep:
+                source = previous / Path(path).name
+                if source.is_file():
+                    shutil.copy2(source, path)
+
         os.makedirs(simulation_path, exist_ok=True)
 
         pool_idx, entry = self._get_structure_pool_entry(i)
@@ -1007,26 +1017,29 @@ class active_learning_launcher:
 
         self._make_model_config(i, simulation_model_config_path, model_params_updater=self._udd_model_params_updater)
 
-        self._prepare_iteration_initial_structure(
-            i,
-            initial_structure_path,
-            simulation_path,
-            presimulation_config_path,
-            presimulation_trajectory_path,
-            presimulation_completed_flag,
-            simulation_model_config_path,
-            simulation_config,
-        )
+        if os.path.isfile(initial_structure_path):
+            entry["run"] = True
+            self._save_structure_pool()
+            logger.info(f"Reusing prepared initial structure at {initial_structure_path}")
+        else:
+            self._prepare_iteration_initial_structure(
+                i,
+                initial_structure_path,
+                simulation_path,
+                presimulation_config_path,
+                presimulation_trajectory_path,
+                presimulation_completed_flag,
+                simulation_model_config_path,
+                simulation_config,
+            )
 
         enerzyme_subprocess = subprocess.Popen(
-            ["enerzyme", "simulate", 
-                "-c", simulation_config_path, 
-                "-o", simulation_path, 
-                "-m", self.output_path, 
-                "-cp", self.calculator_patch,
-                "-pp", self.plumed_patch,
-                "-mc", simulation_model_config_path
-            ],
+            self._enerzyme_simulate_cmd(
+                simulation_config_path,
+                simulation_path,
+                simulation_model_config_path,
+                with_plumed_patch=True,
+            ),
             stdout=sys.stdout,
             stderr=sys.stderr
         )

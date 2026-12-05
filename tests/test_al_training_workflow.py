@@ -53,6 +53,43 @@ class TrainingWorkflowTests(unittest.TestCase):
                     launcher.launch()
             self.assertFalse(Path(launcher._get_simulation_path(0)[4]).exists())
 
+    def test_internal_calculator_md_restarts_from_prepared_structure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            launcher = self.workspace(directory)
+            launcher.n_presimulation_steps_per_iteration = 8
+            fake = fixtures._FakeEnerzyme()
+            failed = False
+            simulations, trainings = [], []
+
+            def run(command, **kwargs):
+                nonlocal failed
+                process = fake(command, **kwargs)
+                if command[1] == "train":
+                    trainings.append(command)
+                if command[1] == "simulate":
+                    self.assertNotIn("-cp", command)
+                    simulations.append(command)
+                    cfg = Path(command[command.index("-c") + 1])
+                    if cfg.parent.name.endswith("-1_md") and cfg.name == "simulation.yaml" and not failed:
+                        failed = True
+                        return mock.Mock(wait=lambda: 1, args=command)
+                return process
+
+            with mock.patch("enerzymette.altoolkit.launcher.subprocess.Popen", side_effect=run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    launcher.launch()
+                paths = launcher._get_simulation_path(1)
+                prepared = Path(paths[5]).read_bytes()
+                equilibrated = Path(paths[7]).read_bytes()
+                self.assertTrue(Path(paths[8]).exists())
+                launcher.launch()
+            self.assertEqual(fake.presim_methods, ["standard_restrained_md"])
+            self.assertEqual(len(trainings), 2)
+            self.assertEqual(Path(paths[5]).read_bytes(), prepared)
+            self.assertEqual(Path(paths[7]).read_bytes(), equilibrated)
+            self.assertTrue(Path(paths[4]).exists())
+            self.assertEqual(len(list(Path(launcher.output_path).glob("*-1_md.interrupted-*"))), 1)
+
     def test_grouped_rounds_start_empty_and_accumulate_current_labels(self):
         with tempfile.TemporaryDirectory() as directory:
             launcher = self.workspace(directory)

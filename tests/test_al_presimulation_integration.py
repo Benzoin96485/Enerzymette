@@ -166,6 +166,8 @@ class _FakeEnerzyme:
 
     def __call__(self, args, *a, stdout=None, stderr=None, **kw):
         argv = list(args)
+        if not all(isinstance(arg, (str, bytes, os.PathLike)) for arg in argv):
+            raise TypeError(f"invalid subprocess argument: {argv!r}")
         if not argv or Path(argv[0]).name != "enerzyme":
             raise AssertionError(f"unexpected command: {argv!r}")
         cmd = argv[1]
