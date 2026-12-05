@@ -1,5 +1,7 @@
 import os, subprocess, pickle, copy, sys, shutil, glob, json
 from random import shuffle
+from pathlib import Path
+from time import time_ns
 from typing import Tuple, Optional, Dict, Callable, Literal, List
 import numpy as np
 import yaml
@@ -14,6 +16,7 @@ from ..scantoolkit.workflow import (
 )
 from ..logger import logger
 from .get_index import get_indices
+from .state import atomic_write, write_json, split_by_source_frame, checkpoint_finished
 from .structures_manifest import SystemManifestEntry, load_systems_manifest
 
 
@@ -73,6 +76,7 @@ class active_learning_launcher:
     ) -> None:
         self.pretrain_path = pretrain_path
         self.pretrain_config = None
+        self.workflow_config = {}
         self.model_config_path = model_config_path
         self.reset_parameters = reset_parameters
         self.output_path = os.path.abspath(output_path)
@@ -172,7 +176,8 @@ class active_learning_launcher:
         if reference_sdf is not None:
             enerzyme_bond_args.extend(["-t", reference_sdf])
         enerzyme_subprocess = subprocess.Popen(enerzyme_bond_args)
-        enerzyme_subprocess.wait()
+        if returncode := enerzyme_subprocess.wait():
+            raise subprocess.CalledProcessError(returncode, enerzyme_subprocess.args)
 
     def _apply_simulation_topology(
         self,
@@ -320,6 +325,17 @@ class active_learning_launcher:
 
         self.model_architecture = all_internal_FFs[self.active_model_key]["architecture"]
         self.model_suffix = all_internal_FFs[self.active_model_key].get("suffix", "")
+        trainer = self.pretrain_config.setdefault("Trainer", {})
+        if not trainer.get("Splitter"):
+            trainer["Splitter"] = {"method": "random", "parts": ["training", "validation"],
+                                   "ratios": [self.training_ratio, 1 - self.training_ratio]}
+        if self.training_config_path and os.path.isfile(self.training_config_path):
+            with open(self.training_config_path) as handle:
+                self.workflow_config = (yaml.safe_load(handle) or {}).get("ActiveLearning", {})
+        alignment = Path(self.output_path) / "energy_alignment.json"
+        if alignment.exists():
+            from .alignment import apply_alignment
+            apply_alignment(self.pretrain_config, json.loads(alignment.read_text()))
 
     def _make_model_config(self, i: int, dump_path: str, 
         new_config_path: Optional[str]=None, 
@@ -417,7 +433,8 @@ class active_learning_launcher:
             stdout=sys.stdout,
             stderr=sys.stderr
         )
-        enerzyme_subprocess.wait()
+        if returncode := enerzyme_subprocess.wait():
+            raise subprocess.CalledProcessError(returncode, enerzyme_subprocess.args)
         logger.info(f"Prediction finished for {prediction_path}")
 
     def _get_simulation_path(self, i: int) -> Tuple[str, str, str, str, str]:
@@ -896,7 +913,7 @@ class active_learning_launcher:
                     with_plumed_patch = False
                 with open(presimulation_config_path, "w") as f:
                     yaml.dump(presimulation_config, f, default_flow_style=False)
-                subprocess.Popen(
+                enerzyme_subprocess = subprocess.Popen(
                     self._enerzyme_simulate_cmd(
                         presimulation_config_path,
                         simulation_path,
@@ -905,15 +922,17 @@ class active_learning_launcher:
                     ),
                     stdout=sys.stdout,
                     stderr=sys.stderr,
-                ).wait()
+                )
+                if returncode := enerzyme_subprocess.wait():
+                    raise subprocess.CalledProcessError(returncode, enerzyme_subprocess.args)
                 if os.path.exists(traj_path):
-                    open(presimulation_completed_flag, "w").close()
                     # Restrained plumed writes plumed.traj.xyz; move aside so
                     # the subsequent steered MD can write a fresh trajectory.
                     if with_plumed_patch and traj_path != presimulation_trajectory_path:
                         if os.path.exists(presimulation_trajectory_path):
                             os.remove(presimulation_trajectory_path)
                         os.rename(traj_path, presimulation_trajectory_path)
+                    open(presimulation_completed_flag, "w").close()
             last_frame = ase.io.read(presimulation_trajectory_path, index=-1)
             ase.io.write(entry["path"], last_frame, format="extxyz")
             ase.io.write(initial_structure_path, last_frame, format="extxyz")
@@ -945,10 +964,20 @@ class active_learning_launcher:
         if os.path.exists(simulation_completed_flag):
             logger.info(f"Simulation completed for {simulation_path} and skipped.")
             return
-        else:
-            if os.path.exists(simulation_path):
-                shutil.rmtree(simulation_path)
-        
+        if os.path.exists(simulation_path):
+            previous = Path(simulation_path).with_name(Path(simulation_path).name + f".interrupted-{time_ns()}")
+            Path(simulation_path).rename(previous)
+            Path(simulation_path).mkdir()
+            # Restart steered MD from the same prepared coordinates. Keep a
+            # completed pre-simulation instead of advancing the pool twice.
+            keep = [initial_structure_path]
+            if (previous / Path(presimulation_completed_flag).name).is_file():
+                keep.extend([presimulation_config_path, presimulation_trajectory_path, presimulation_completed_flag])
+            for path in keep:
+                source = previous / Path(path).name
+                if source.is_file():
+                    shutil.copy2(source, path)
+
         os.makedirs(simulation_path, exist_ok=True)
 
         pool_idx, entry = self._get_structure_pool_entry(i)
@@ -988,30 +1017,34 @@ class active_learning_launcher:
 
         self._make_model_config(i, simulation_model_config_path, model_params_updater=self._udd_model_params_updater)
 
-        self._prepare_iteration_initial_structure(
-            i,
-            initial_structure_path,
-            simulation_path,
-            presimulation_config_path,
-            presimulation_trajectory_path,
-            presimulation_completed_flag,
-            simulation_model_config_path,
-            simulation_config,
-        )
+        if os.path.isfile(initial_structure_path):
+            entry["run"] = True
+            self._save_structure_pool()
+            logger.info(f"Reusing prepared initial structure at {initial_structure_path}")
+        else:
+            self._prepare_iteration_initial_structure(
+                i,
+                initial_structure_path,
+                simulation_path,
+                presimulation_config_path,
+                presimulation_trajectory_path,
+                presimulation_completed_flag,
+                simulation_model_config_path,
+                simulation_config,
+            )
 
         enerzyme_subprocess = subprocess.Popen(
-            ["enerzyme", "simulate", 
-                "-c", simulation_config_path, 
-                "-o", simulation_path, 
-                "-m", self.output_path, 
-                "-cp", self.calculator_patch,
-                "-pp", self.plumed_patch,
-                "-mc", simulation_model_config_path
-            ],
+            self._enerzyme_simulate_cmd(
+                simulation_config_path,
+                simulation_path,
+                simulation_model_config_path,
+                with_plumed_patch=True,
+            ),
             stdout=sys.stdout,
             stderr=sys.stderr
         )
-        enerzyme_subprocess.wait()
+        if returncode := enerzyme_subprocess.wait():
+            raise subprocess.CalledProcessError(returncode, enerzyme_subprocess.args)
 
         if os.path.exists(simulation_trajectory_path):
             open(simulation_completed_flag, "w").close()
@@ -1085,7 +1118,8 @@ class active_learning_launcher:
             stdout=sys.stdout,
             stderr=sys.stderr
         )
-        enerzyme_subprocess.wait()
+        if returncode := enerzyme_subprocess.wait():
+            raise subprocess.CalledProcessError(returncode, enerzyme_subprocess.args)
         logger.info(f"Fragments extracted to {extraction_file_path}")
 
     def _get_annotation_path(self, i: int) -> str:
@@ -1156,33 +1190,40 @@ class active_learning_launcher:
         return os.path.join(self.output_path, f"merged_dataset_{i}.pkl")
 
     def _merge_dataset(self, i: int) -> None:
-        _, _, training_set_path, validation_set_path, _ = self._get_training_path(i)
+        training_path, _, training_set_path, validation_set_path, _ = self._get_training_path(i)
         if os.path.exists(training_set_path) and os.path.exists(validation_set_path):
             logger.info(f"Merged dataset found at {training_set_path} and {validation_set_path}. Merging skipped.")
             return
-        
         if i > 0:
             _, _, old_training_set_path, old_validation_set_path, _ = self._get_training_path(i - 1)
-            with open(old_training_set_path, "rb") as f:
-                all_training_datapoints = pickle.load(f)
-            with open(old_validation_set_path, "rb") as f:
-                all_validation_datapoints = pickle.load(f)
+            with open(old_training_set_path, "rb") as handle:
+                training = pickle.load(handle)
+            with open(old_validation_set_path, "rb") as handle:
+                validation = pickle.load(handle)
         else:
-            all_training_datapoints = []
-            all_validation_datapoints = []
-            
+            training, validation = [], []
+        report = {"iteration": i, "previous_training": len(training), "previous_validation": len(validation)}
         annotation_file_path, _ = self._get_annotation_path(i)
-        with open(annotation_file_path, "rb") as f:
-            datapoints = pickle.load(f)
-        shuffle(datapoints)
-        len_training_set = int(len(datapoints) * self.training_ratio)
-        all_training_datapoints.extend(datapoints[:len_training_set])
-        all_validation_datapoints.extend(datapoints[len_training_set:])
-
-        with open(training_set_path, "wb") as f:
-            pickle.dump(all_training_datapoints, f)
-        with open(validation_set_path, "wb") as f:
-            pickle.dump(all_validation_datapoints, f)
+        with open(annotation_file_path, "rb") as handle:
+            datapoints = pickle.load(handle)
+        split_by = self.workflow_config.get("split_by", "fragment")
+        if split_by == "source_frame":
+            seed = int(self.workflow_config.get("split_seed", 114514)) + i
+            new_training, new_validation, groups = split_by_source_frame(
+                datapoints, self._get_extraction_path(i)[1], self.training_ratio, seed)
+            report.update(groups)
+        elif split_by == "fragment":
+            shuffle(datapoints)
+            count = int(len(datapoints) * self.training_ratio)
+            new_training, new_validation = datapoints[:count], datapoints[count:]
+        else:
+            raise ValueError(f"Unknown active-learning split_by {split_by}")
+        training.extend(new_training)
+        validation.extend(new_validation)
+        atomic_write(training_set_path, pickle.dumps(training))
+        atomic_write(validation_set_path, pickle.dumps(validation))
+        report.update(training=len(training), validation=len(validation), split_by=split_by)
+        write_json(Path(training_path) / "split.json", report)
         logger.info(f"Merged dataset saved to {training_set_path} and {validation_set_path}")
 
     def _training_model_params_updater(self, i: int, model_param: Dict) -> None:
@@ -1195,6 +1236,12 @@ class active_learning_launcher:
             return
         
         os.makedirs(training_path, exist_ok=True)
+        model_path = Path(training_path) / self._get_model_str(i + 1)
+        published = Path(self.output_path) / self._get_model_str(i + 1)
+        succeeded = Path(training_path) / "training_succeeded"
+        if succeeded.exists():
+            self._publish_training(model_path, published, training_completed_flag)
+            return
         self._merge_dataset(i)
         training_set_config = copy.deepcopy(self.pretrain_config["Datahub"])
         if self.training_config_path:
@@ -1241,19 +1288,64 @@ class active_learning_launcher:
             new_trainer_config=new_trainer_config,
             model_params_updater=self._training_model_params_updater
         )
-        enerzyme_subprocess = subprocess.Popen(
-            ["enerzyme", "train", "-c", training_config_path, "-o", training_path],
-            stdout=sys.stdout,
-            stderr=sys.stderr
-        )
-        if returncode := enerzyme_subprocess.wait():
-            raise subprocess.CalledProcessError(returncode, enerzyme_subprocess.args)
-        shutil.move(os.path.join(training_path, self._get_model_str(i + 1)), os.path.join(self.output_path))
-        f = open(os.path.join(training_path, "training_completed"), "w")
-        f.close()
+        with open(training_config_path) as handle:
+            config = yaml.safe_load(handle)
+        config.pop("ActiveLearning", None)
+        alignment_options = self.workflow_config.get("energy_alignment")
+        if i == 0 and alignment_options is not None:
+            from .alignment import align_first_round, apply_alignment
+            report = align_first_round(config, self.output_path, alignment_options)
+            apply_alignment(self.pretrain_config, report)
+        checkpoint = model_path / "model_last.pth"
+        finished = False
+        if checkpoint.exists():
+            config["Modelhub"]["internal_FFs"][self.active_model_key]["pretrain_path"] = str(model_path)
+            config["Trainer"].update(resume=2, refresh_patience=False, refresh_best_score=False,
+                                     reset_parameters=False)
+            finished = checkpoint_finished(checkpoint, config["Trainer"])
+        atomic_write(training_config_path, yaml.safe_dump(config, sort_keys=False).encode())
+        batch_options = self.workflow_config.get("auto_batch_size")
+        if batch_options is not None and not finished:
+            from .batch_size import select
+            batch = select(training_config_path, training_path, batch_options)
+            config["Trainer"].update(batch_size=batch["batch_size"],
+                                     inference_batch_size=batch["inference_batch_size"])
+            atomic_write(training_config_path, yaml.safe_dump(config, sort_keys=False).encode())
+        if not finished:
+            attempt = Path(training_path) / "training_attempted"
+            if attempt.exists():
+                for directory in Path(training_path).glob("processed_dataset_*"):
+                    if ".interrupted-" not in directory.name:
+                        directory.rename(directory.with_name(directory.name + f".interrupted-{time_ns()}"))
+            attempt.touch()
+            enerzyme_subprocess = subprocess.Popen(
+                ["enerzyme", "train", "-c", training_config_path, "-o", training_path],
+                stdout=sys.stdout, stderr=sys.stderr
+            )
+            if returncode := enerzyme_subprocess.wait():
+                raise subprocess.CalledProcessError(returncode, enerzyme_subprocess.args)
+        succeeded.touch()
+        self._publish_training(model_path, published, training_completed_flag)
         logger.info(f"Training finished for {training_path}")
 
+    def _publish_training(self, model_path, published, completed_flag):
+        if model_path.exists():
+            if published.exists():
+                raise FileExistsError(f"Both training and published model directories exist for {published}")
+            model_path.rename(published)
+        if not published.is_dir():
+            raise FileNotFoundError(f"Completed training model is missing at {published}")
+        Path(completed_flag).touch()
+
     def launch(self) -> None:
+        import fcntl
+
+        os.makedirs(self.output_path, exist_ok=True)
+        with open(os.path.join(self.output_path, ".active_learning.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._launch()
+
+    def _launch(self) -> None:
         self._get_topology()
         self._get_model_config()
         initial_model_path = os.path.join(self.output_path, self._get_model_str(0))
@@ -1270,3 +1362,4 @@ class active_learning_launcher:
             self._extraction_step(i)
             self._annotation_step(i)
             self._training_step(i)
+        write_json(Path(self.output_path) / "active_learning_completed.json", {"iterations": self.n_iterations})
